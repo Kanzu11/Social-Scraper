@@ -1,0 +1,163 @@
+import asyncio
+import logging
+from typing import Any
+
+from app.core.config import Settings
+from app.core.exceptions import UpstreamScrapeError, UpstreamTimeoutError
+from app.scraping.http_client import RawResponse
+from app.utils.url import validate_public_hostname
+
+logger = logging.getLogger(__name__)
+
+_BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+_BLOCKED_DOMAIN_SUBSTRINGS = (
+    "doubleclick.net",
+    "googlesyndication.com",
+    "vimeo.com",
+    "youtube.com/embed",
+)
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+class PlaywrightBrowserClient:
+    """Lazy async Chromium fallback client with bounded concurrency."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._startup_lock = asyncio.Lock()
+        self._semaphore = asyncio.Semaphore(settings.playwright_max_concurrency)
+
+    async def _ensure_browser(self) -> Any:
+        if self._browser is not None:
+            return self._browser
+        async with self._startup_lock:
+            if self._browser is not None:
+                return self._browser
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as exc:
+                raise UpstreamScrapeError(
+                    "Playwright is not installed in this environment."
+                ) from exc
+
+            try:
+                self._playwright = await async_playwright().start()
+                launch_kwargs: dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                        "--no-sandbox",
+                    ],
+                }
+                if self._settings.proxy_url:
+                    launch_kwargs["proxy"] = {"server": self._settings.proxy_url}
+                self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+                logger.info("Initialized Playwright Chromium fallback browser.")
+            except Exception as exc:
+                await self.close()
+                raise UpstreamScrapeError(
+                    f"Failed to launch Playwright Chromium fallback: {exc}"
+                ) from exc
+        return self._browser
+
+    async def _handle_route(self, route: Any) -> None:
+        request = route.request
+        if request.resource_type in _BLOCKED_RESOURCE_TYPES:
+            await route.abort()
+            return
+        req_url = request.url.lower()
+        if any(domain in req_url for domain in _BLOCKED_DOMAIN_SUBSTRINGS):
+            await route.abort()
+            return
+        await route.continue_()
+
+    async def fetch(self, url: str, expect_json: bool = False) -> RawResponse:
+        browser = await self._ensure_browser()
+        timeout_ms = self._settings.playwright_timeout_ms
+
+        async with self._semaphore:
+            context = await browser.new_context(
+                user_agent=_USER_AGENT,
+                viewport={"width": 1366, "height": 768},
+                locale="en-US",
+                java_script_enabled=True,
+            )
+            page = await context.new_page()
+            try:
+                await page.route("**/*", self._handle_route)
+                response = await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=timeout_ms,
+                )
+
+                try:
+                    title = (await page.title()).lower()
+                    if "just a moment" in title or "checking your browser" in title:
+                        await page.wait_for_timeout(4500)
+                except Exception:
+                    pass
+
+                final_url = page.url or url
+                if final_url != url:
+                    await validate_public_hostname(final_url)
+
+                status_code = int(response.status) if response is not None else 200
+                resp_headers = (
+                    {str(k).lower(): str(v) for k, v in (await response.all_headers()).items()}
+                    if response is not None
+                    else {}
+                )
+
+                if expect_json:
+                    text = ""
+                    if response is not None:
+                        try:
+                            text = await response.text()
+                        except Exception:
+                            text = ""
+                    if not text or text.lstrip().startswith("<"):
+                        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                else:
+                    text = await page.content()
+
+                return RawResponse(
+                    url=url,
+                    final_url=final_url,
+                    status_code=status_code,
+                    text=text,
+                    headers=resp_headers,
+                )
+            except TimeoutError as exc:
+                raise UpstreamTimeoutError(
+                    f"Playwright timed out rendering '{url}' after {timeout_ms}ms."
+                ) from exc
+            except Exception as exc:
+                if exc.__class__.__name__ == "TimeoutError":
+                    raise UpstreamTimeoutError(
+                        f"Playwright timed out rendering '{url}' after {timeout_ms}ms."
+                    ) from exc
+                raise UpstreamScrapeError(
+                    f"Playwright failed rendering '{url}': {exc}"
+                ) from exc
+            finally:
+                await context.close()
+
+    async def close(self) -> None:
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            finally:
+                self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            finally:
+                self._playwright = None
