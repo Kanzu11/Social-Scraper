@@ -31,6 +31,7 @@ from app.utils.url import (
     extract_product_target,
     normalize_store_url,
     sanitize_url,
+    validate_public_hostname,
 )
 
 logger = logging.getLogger(__name__)
@@ -253,6 +254,8 @@ class ShopifyIntelligenceService:
                     scrape_strategy="cache",
                     elapsed_ms=elapsed_ms,
                 )
+
+        await validate_public_hostname(base_url)
 
         # Fetch .json and .js concurrently so decimal pricing/timestamps merge with live variant availability.
         json_task = self._scraper.fetch_json(f"{product_url}.json")
