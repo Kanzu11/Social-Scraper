@@ -1,0 +1,38 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    shm_size: "1gb"
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      REDIS_URL: redis://redis:6379/0
+      PLAYWRIGHT_ENABLED: "true"
+      PLAYWRIGHT_MAX_CONCURRENCY: "2"
+      RATE_LIMIT_REQUESTS: "60"
+      RATE_LIMIT_WINDOW_SECONDS: "60"
+      RAPIDAPI_PROXY_SECRET: ${RAPIDAPI_PROXY_SECRET:-}
+      API_KEYS: ${API_KEYS:-}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-false}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "60", "100"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  redis_data:

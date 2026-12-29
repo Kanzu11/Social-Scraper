@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: shopify-store-intelligence-api
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: shopify-intel-redis
+          property: connectionString
+      - key: RAPIDAPI_PROXY_SECRET
+        sync: false
+      - key: API_KEYS
+        sync: false
+      - key: PLAYWRIGHT_ENABLED
+        value: "true"
+      - key: PLAYWRIGHT_MAX_CONCURRENCY
+        value: "2"
+      - key: WEB_CONCURRENCY
+        value: "2"
+
+  - type: redis
+    name: shopify-intel-redis
+    plan: starter
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
