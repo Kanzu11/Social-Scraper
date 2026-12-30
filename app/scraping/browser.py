@@ -1,9 +1,15 @@
 import asyncio
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 from app.core.config import Settings
-from app.core.exceptions import UpstreamScrapeError, UpstreamTimeoutError
+from app.core.exceptions import (
+    InvalidUrlError,
+    SSRFBlockedError,
+    UpstreamScrapeError,
+    UpstreamTimeoutError,
+)
 from app.scraping.http_client import RawResponse
 from app.utils.url import validate_public_hostname
 
@@ -67,20 +73,34 @@ class PlaywrightBrowserClient:
                 ) from exc
         return self._browser
 
-    async def _handle_route(self, route: Any) -> None:
-        request = route.request
-        if request.resource_type in _BLOCKED_RESOURCE_TYPES:
-            await route.abort()
-            return
-        req_url = request.url.lower()
-        if any(domain in req_url for domain in _BLOCKED_DOMAIN_SUBSTRINGS):
-            await route.abort()
-            return
-        await route.continue_()
-
     async def fetch(self, url: str, expect_json: bool = False) -> RawResponse:
         browser = await self._ensure_browser()
         timeout_ms = self._settings.playwright_timeout_ms
+        validated_hosts: set[str] = set()
+        blocked_ssrf_error: list[SSRFBlockedError | InvalidUrlError] = []
+
+        async def _route_handler(route: Any) -> None:
+            request = route.request
+            if request.resource_type in _BLOCKED_RESOURCE_TYPES:
+                await route.abort()
+                return
+            req_url = request.url
+            req_url_lower = req_url.lower()
+            if any(domain in req_url_lower for domain in _BLOCKED_DOMAIN_SUBSTRINGS):
+                await route.abort()
+                return
+            if req_url_lower.startswith(("http://", "https://")):
+                host = (urlparse(req_url).hostname or "").lower()
+                if host and host not in validated_hosts:
+                    try:
+                        await validate_public_hostname(req_url)
+                        validated_hosts.add(host)
+                    except (SSRFBlockedError, InvalidUrlError) as exc:
+                        if request.is_navigation_request():
+                            blocked_ssrf_error.append(exc)
+                        await route.abort("accessdenied")
+                        return
+            await route.continue_()
 
         async with self._semaphore:
             context = await browser.new_context(
@@ -91,12 +111,14 @@ class PlaywrightBrowserClient:
             )
             page = await context.new_page()
             try:
-                await page.route("**/*", self._handle_route)
+                await page.route("**/*", _route_handler)
                 response = await page.goto(
                     url,
                     wait_until="domcontentloaded",
                     timeout=timeout_ms,
                 )
+                if blocked_ssrf_error:
+                    raise blocked_ssrf_error[0]
 
                 try:
                     title = (await page.title()).lower()
@@ -135,11 +157,17 @@ class PlaywrightBrowserClient:
                     text=text,
                     headers=resp_headers,
                 )
+            except (SSRFBlockedError, InvalidUrlError):
+                raise
             except TimeoutError as exc:
+                if blocked_ssrf_error:
+                    raise blocked_ssrf_error[0] from exc
                 raise UpstreamTimeoutError(
                     f"Playwright timed out rendering '{url}' after {timeout_ms}ms."
                 ) from exc
             except Exception as exc:
+                if blocked_ssrf_error:
+                    raise blocked_ssrf_error[0] from exc
                 if exc.__class__.__name__ == "TimeoutError":
                     raise UpstreamTimeoutError(
                         f"Playwright timed out rendering '{url}' after {timeout_ms}ms."

@@ -32,6 +32,17 @@ class Settings(BaseSettings):
     auth_required: bool = False
     rate_limit_requests: int = Field(default=60, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
+    restrict_cache_refresh_to_paid: bool = True
+
+    # RapidAPI per-tier limits
+    tier_rate_limit_basic: int = Field(default=10, ge=1)
+    tier_rate_limit_pro: int = Field(default=60, ge=1)
+    tier_rate_limit_ultra: int = Field(default=180, ge=1)
+    tier_rate_limit_mega: int = Field(default=500, ge=1)
+    tier_batch_max_basic: int = Field(default=3, ge=1, le=25)
+    tier_batch_max_pro: int = Field(default=10, ge=1, le=25)
+    tier_batch_max_ultra: int = Field(default=25, ge=1, le=25)
+    tier_batch_max_mega: int = Field(default=25, ge=1, le=25)
 
     # Hybrid scraper
     scraper_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)

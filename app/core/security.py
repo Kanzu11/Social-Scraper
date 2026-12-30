@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 from dataclasses import dataclass
 from typing import Literal
@@ -6,7 +7,7 @@ from fastapi import Request, Response
 
 from app.cache.base import CacheBackend
 from app.core.config import Settings
-from app.core.exceptions import AuthenticationError, RateLimitExceededError
+from app.core.exceptions import AppError, AuthenticationError, RateLimitExceededError
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,10 @@ def _extract_client_ip(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
+
+
+def _hash_api_key(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
 
 
 def verify_client_auth(request: Request, settings: Settings) -> AuthContext:
@@ -53,9 +58,8 @@ def verify_client_auth(request: Request, settings: Settings) -> AuthContext:
     valid_keys = settings.parsed_api_keys
     if api_key_provided is not None and valid_keys:
         if any(hmac.compare_digest(api_key_provided, expected) for expected in valid_keys):
-            key_suffix = api_key_provided[-6:] if len(api_key_provided) >= 6 else "short"
             return AuthContext(
-                client_id=f"apikey:{key_suffix}",
+                client_id=f"apikey:{_hash_api_key(api_key_provided)}",
                 tier="DIRECT",
                 auth_method="api_key",
             )
@@ -85,6 +89,44 @@ def verify_client_auth(request: Request, settings: Settings) -> AuthContext:
     )
 
 
+def resolve_tier_rate_limit(auth: AuthContext, settings: Settings) -> int:
+    if auth.auth_method != "rapidapi":
+        return settings.rate_limit_requests
+    tier_map = {
+        "BASIC": settings.tier_rate_limit_basic,
+        "PRO": settings.tier_rate_limit_pro,
+        "ULTRA": settings.tier_rate_limit_ultra,
+        "MEGA": settings.tier_rate_limit_mega,
+    }
+    return tier_map.get(auth.tier, settings.rate_limit_requests)
+
+
+def resolve_tier_batch_limit(auth: AuthContext, settings: Settings) -> int:
+    if auth.auth_method != "rapidapi":
+        return settings.batch_max_urls
+    tier_map = {
+        "BASIC": settings.tier_batch_max_basic,
+        "PRO": settings.tier_batch_max_pro,
+        "ULTRA": settings.tier_batch_max_ultra,
+        "MEGA": settings.tier_batch_max_mega,
+    }
+    return tier_map.get(auth.tier, settings.batch_max_urls)
+
+
+def enforce_refresh_permission(auth: AuthContext, refresh: bool, settings: Settings) -> None:
+    if (
+        refresh
+        and settings.restrict_cache_refresh_to_paid
+        and auth.auth_method == "rapidapi"
+        and auth.tier == "BASIC"
+    ):
+        raise AppError(
+            code="TIER_UPGRADE_REQUIRED",
+            message="Cache bypass (refresh=true) requires a paid subscription tier.",
+            status_code=403,
+        )
+
+
 async def enforce_rate_limit(
     response: Response,
     auth: AuthContext,
@@ -92,7 +134,7 @@ async def enforce_rate_limit(
     settings: Settings,
 ) -> None:
     """Apply fixed-window rate limiting and attach standard X-RateLimit-* headers."""
-    limit = settings.rate_limit_requests
+    limit = resolve_tier_rate_limit(auth, settings)
     window = settings.rate_limit_window_seconds
     count, ttl_remaining = await cache.increment_window(
         f"shopify_intel:rl:{auth.client_id}",
@@ -100,6 +142,7 @@ async def enforce_rate_limit(
     )
     remaining = max(0, limit - count)
 
+    response.headers["X-RateLimit-Tier"] = auth.tier
     response.headers["X-RateLimit-Limit"] = str(limit)
     response.headers["X-RateLimit-Remaining"] = str(remaining)
     response.headers["X-RateLimit-Reset"] = str(ttl_remaining)

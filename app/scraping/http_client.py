@@ -2,6 +2,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin
 
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException, Timeout
@@ -14,6 +15,8 @@ from app.utils.url import validate_public_hostname
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = {502, 503, 504}
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 6
 
 
 @dataclass(slots=True)
@@ -75,13 +78,31 @@ class CurlHttpClient:
         last_error: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
+            current_url = url
+            hops = 0
+            response = None
+            resp_headers: dict[str, str] = {}
+
             try:
-                response = await session.get(
-                    url,
-                    headers=headers,
-                    allow_redirects=True,
-                    max_redirects=6,
-                )
+                while True:
+                    response = await session.get(
+                        current_url,
+                        headers=headers,
+                        allow_redirects=False,
+                    )
+                    resp_headers = self._normalize_headers(response.headers)
+                    location = resp_headers.get("location")
+                    if response.status_code in _REDIRECT_STATUS_CODES and location:
+                        if hops >= _MAX_REDIRECTS:
+                            raise UpstreamScrapeError(
+                                f"Exceeded maximum redirects ({_MAX_REDIRECTS}) fetching '{url}'."
+                            )
+                        next_url = urljoin(current_url, location.strip())
+                        await validate_public_hostname(next_url)
+                        current_url = next_url
+                        hops += 1
+                        continue
+                    break
             except Timeout as exc:
                 last_error = exc
                 if attempt < max_attempts:
@@ -99,10 +120,7 @@ class CurlHttpClient:
                     f"Network error while fetching '{url}': {exc}"
                 ) from exc
 
-            final_url = str(response.url) if response.url else url
-            if final_url != url:
-                await validate_public_hostname(final_url)
-
+            final_url = current_url
             content = response.content or b""
             if len(content) > self._settings.scraper_max_response_bytes:
                 raise UpstreamScrapeError(

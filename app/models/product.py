@@ -96,7 +96,7 @@ class PaginatedProducts(BaseModel):
 class BatchProductsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    urls: list[str] = Field(..., min_length=1, max_length=10)
+    urls: list[str] = Field(..., min_length=1, max_length=25)
     refresh: bool = False
 
 

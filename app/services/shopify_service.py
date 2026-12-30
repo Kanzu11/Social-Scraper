@@ -95,6 +95,8 @@ class ShopifyIntelligenceService:
                     elapsed_ms=elapsed_ms,
                 )
 
+        await validate_public_hostname(base_url)
+
         homepage_res, products_out, collections_out, meta_out = await asyncio.gather(
             self._scraper.fetch(base_url, expect_json=False),
             self._try_fetch_json(f"{base_url}/products.json?limit=50"),
@@ -178,6 +180,8 @@ class ShopifyIntelligenceService:
                     scrape_strategy="cache",
                     elapsed_ms=elapsed_ms,
                 )
+
+        await validate_public_hostname(base_url)
 
         if collection_slug:
             feed_url = f"{base_url}/collections/{collection_slug}/products.json?limit={limit}&page={page}"
@@ -356,6 +360,8 @@ class ShopifyIntelligenceService:
                     scrape_strategy="cache",
                     elapsed_ms=elapsed_ms,
                 )
+
+        await validate_public_hostname(base_url)
 
         feed_url = f"{base_url}/collections.json?limit={limit}&page={page}"
         collections_out, res = await self._try_fetch_json(feed_url)

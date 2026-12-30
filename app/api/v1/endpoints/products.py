@@ -2,6 +2,7 @@ from fastapi import APIRouter, Query, Response
 
 from app.api.deps import AuthDep, SettingsDep, ShopifyServiceDep
 from app.core.exceptions import AppError
+from app.core.security import enforce_refresh_permission, resolve_tier_batch_limit
 from app.models.common import ApiResponse, ErrorResponse
 from app.models.product import (
     BatchProductsData,
@@ -18,6 +19,7 @@ router = APIRouter(tags=["Products"])
     response_model=ApiResponse[PaginatedProducts],
     responses={
         400: {"model": ErrorResponse, "description": "Invalid or blocked URL"},
+        403: {"model": ErrorResponse, "description": "Tier restriction"},
         404: {"model": ErrorResponse, "description": "Products feed not found"},
         429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
@@ -26,7 +28,8 @@ router = APIRouter(tags=["Products"])
 )
 async def list_products(
     response: Response,
-    _auth: AuthDep,
+    auth: AuthDep,
+    settings: SettingsDep,
     service: ShopifyServiceDep,
     url: str = Query(..., description="Shopify store URL or domain."),
     page: int = Query(1, ge=1, le=250, description="1-based page number."),
@@ -34,6 +37,7 @@ async def list_products(
     collection: str | None = Query(None, description="Optional collection handle filter."),
     refresh: bool = Query(False, description="Bypass cache and re-scrape live data."),
 ) -> ApiResponse[PaginatedProducts]:
+    enforce_refresh_permission(auth, refresh, settings)
     data, meta = await service.get_store_products(
         url,
         page=page,
@@ -50,6 +54,7 @@ async def list_products(
     response_model=ApiResponse[NormalizedProduct],
     responses={
         400: {"model": ErrorResponse, "description": "Invalid or blocked product URL"},
+        403: {"model": ErrorResponse, "description": "Tier restriction"},
         404: {"model": ErrorResponse, "description": "Product not found"},
         429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
@@ -61,11 +66,13 @@ async def list_products(
 )
 async def get_product(
     response: Response,
-    _auth: AuthDep,
+    auth: AuthDep,
+    settings: SettingsDep,
     service: ShopifyServiceDep,
     url: str = Query(..., description="Full Shopify product URL containing /products/<handle>."),
     refresh: bool = Query(False, description="Bypass cache and re-scrape live data."),
 ) -> ApiResponse[NormalizedProduct]:
+    enforce_refresh_permission(auth, refresh, settings)
     product, meta = await service.get_single_product(url, refresh=refresh)
     response.headers["X-Cache"] = "HIT" if meta.cached else "MISS"
     return ApiResponse(success=True, meta=meta, data=product)
@@ -76,22 +83,25 @@ async def get_product(
     response_model=ApiResponse[BatchProductsData],
     responses={
         400: {"model": ErrorResponse, "description": "Batch size exceeded or invalid payload"},
+        403: {"model": ErrorResponse, "description": "Tier restriction"},
         429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
     summary="Scrape multiple Shopify products in parallel",
-    description="Concurrently extracts up to 10 product URLs with per-item error isolation.",
+    description="Concurrently extracts multiple product URLs (tier-limited up to 25) with per-item error isolation.",
 )
 async def batch_products(
     response: Response,
     payload: BatchProductsRequest,
-    _auth: AuthDep,
+    auth: AuthDep,
     settings: SettingsDep,
     service: ShopifyServiceDep,
 ) -> ApiResponse[BatchProductsData]:
-    if len(payload.urls) > settings.batch_max_urls:
+    enforce_refresh_permission(auth, payload.refresh, settings)
+    max_batch = resolve_tier_batch_limit(auth, settings)
+    if len(payload.urls) > max_batch:
         raise AppError(
             code="BATCH_LIMIT_EXCEEDED",
-            message=f"Maximum of {settings.batch_max_urls} URLs allowed per batch request.",
+            message=f"Maximum of {max_batch} URLs allowed per batch request on tier '{auth.tier}'.",
             status_code=400,
         )
     data, meta = await service.get_batch_products(payload.urls, refresh=payload.refresh)
