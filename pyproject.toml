@@ -26,6 +26,7 @@ dev = [
     "pytest>=8.3.0,<9.0.0",
     "pytest-asyncio>=0.24.0,<1.0.0",
     "httpx>=0.28.0,<1.0.0",
+    "ruff>=0.8.0,<1.0.0",
 ]
 
 [tool.pytest.ini_options]
@@ -36,3 +37,11 @@ addopts = "-q --tb=short"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 105
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

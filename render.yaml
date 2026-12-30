@@ -11,6 +11,10 @@ services:
         value: production
       - key: LOG_LEVEL
         value: INFO
+      - key: LOG_FORMAT
+        value: json
+      - key: METRICS_ENABLED
+        value: "true"
       - key: REDIS_URL
         fromService:
           type: redis
@@ -20,6 +24,10 @@ services:
         sync: false
       - key: API_KEYS
         sync: false
+      - key: PROXY_URLS
+        sync: false
+      - key: RESTRICT_CACHE_REFRESH_TO_PAID
+        value: "true"
       - key: PLAYWRIGHT_ENABLED
         value: "true"
       - key: PLAYWRIGHT_MAX_CONCURRENCY
