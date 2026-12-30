@@ -49,3 +49,16 @@ class HealthResponse(BaseModel):
     uptime_seconds: float
     cache_backend: str
     playwright_enabled: bool
+
+
+class RootResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    service: str
+    version: str
+    status: Literal["ok"] = "ok"
+    docs_url: str
+    openapi_url: str
+    health_url: str
+    metrics_url: str | None = None
+    endpoints: list[str]

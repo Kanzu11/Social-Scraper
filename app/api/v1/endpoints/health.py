@@ -1,8 +1,10 @@
 import time
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 
 from app.api.deps import CacheDep, SettingsDep
+from app.core.metrics import MetricsRegistry
 from app.models.common import HealthResponse
 
 router = APIRouter(tags=["Health"])
@@ -29,4 +31,24 @@ async def health_check(
         uptime_seconds=uptime,
         cache_backend=cache.backend_name,
         playwright_enabled=settings.playwright_enabled,
+    )
+
+
+@router.get(
+    "/metrics",
+    response_class=PlainTextResponse,
+    summary="Prometheus metrics",
+    description="Exposes HTTP request, cache hit/miss, and upstream scrape metrics in Prometheus text format.",
+    include_in_schema=False,
+)
+async def prometheus_metrics(
+    request: Request,
+    settings: SettingsDep,
+) -> PlainTextResponse:
+    if not settings.metrics_enabled:
+        raise HTTPException(status_code=404, detail="Metrics endpoint is disabled.")
+    metrics: MetricsRegistry = request.app.state.metrics
+    return PlainTextResponse(
+        content=metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
     )

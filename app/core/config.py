@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,6 +17,8 @@ class Settings(BaseSettings):
     app_version: str = "1.0.0"
     app_env: str = "development"
     log_level: str = "INFO"
+    log_format: Literal["text", "json"] = "text"
+    metrics_enabled: bool = True
     cors_origins: str = "*"
 
     # Cache

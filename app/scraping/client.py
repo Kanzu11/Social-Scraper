@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from app.core.config import Settings
 from app.core.exceptions import ResourceNotFoundError, UpstreamScrapeError
+from app.core.metrics import MetricsRegistry
 from app.scraping.browser import PlaywrightBrowserClient
 from app.scraping.detector import should_fallback_to_browser
 from app.scraping.http_client import CurlHttpClient, RawResponse
@@ -35,10 +36,12 @@ class HybridScraper:
         settings: Settings,
         http_client: CurlHttpClient | None = None,
         browser_client: PlaywrightBrowserClient | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         self._settings = settings
         self._http_client = http_client or CurlHttpClient(settings)
         self._browser_client = browser_client or PlaywrightBrowserClient(settings)
+        self._metrics = metrics
 
     async def fetch(self, url: str, expect_json: bool = False) -> ScrapeResult:
         started = time.perf_counter()
@@ -73,6 +76,8 @@ class HybridScraper:
                 strategy = "playwright"
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        if self._metrics is not None:
+            self._metrics.record_scrape(strategy, raw.status_code)
         return ScrapeResult(
             url=raw.url,
             final_url=raw.final_url,
