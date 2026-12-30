@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     scraper_impersonate: str = "chrome"
     scraper_max_response_bytes: int = Field(default=10 * 1024 * 1024, ge=65536)
     proxy_url: str | None = None
+    proxy_urls: str | None = None
+    proxy_cooldown_seconds: float = Field(default=60.0, ge=1.0, le=3600.0)
 
     # Playwright fallback
     playwright_enabled: bool = True
@@ -71,6 +73,20 @@ class Settings(BaseSettings):
         if not raw or raw == "*":
             return ["*"]
         return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+    @property
+    def parsed_proxy_urls(self) -> list[str]:
+        items: list[str] = []
+        seen: set[str] = set()
+        for source in (self.proxy_urls, self.proxy_url):
+            if not source:
+                continue
+            for part in source.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    items.append(cleaned)
+        return items
 
     @property
     def is_auth_enabled(self) -> bool:

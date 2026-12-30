@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 from app.cache.base import CacheBackend, build_cache_key
+from app.cache.singleflight import SingleFlight
 from app.core.config import Settings
 from app.core.exceptions import AppError, ResourceNotFoundError, UpstreamScrapeError
 from app.models.collection import PaginatedCollections
@@ -49,6 +50,7 @@ class ShopifyIntelligenceService:
         self._settings = settings
         self._scraper = scraper
         self._cache = cache
+        self._singleflight = SingleFlight()
 
     async def _try_fetch_json(self, url: str) -> tuple[dict[str, Any] | None, ScrapeResult | None]:
         try:
@@ -95,47 +97,53 @@ class ShopifyIntelligenceService:
                     elapsed_ms=elapsed_ms,
                 )
 
-        await validate_public_hostname(base_url)
+        async def _load_store() -> tuple[StoreProfile, str]:
+            await validate_public_hostname(base_url)
+            homepage_res, products_out, collections_out, meta_out = await asyncio.gather(
+                self._scraper.fetch(base_url, expect_json=False),
+                self._try_fetch_json(f"{base_url}/products.json?limit=50"),
+                self._try_fetch_json(f"{base_url}/collections.json?limit=50"),
+                self._try_fetch_json(f"{base_url}/meta.json"),
+                return_exceptions=True,
+            )
 
-        homepage_res, products_out, collections_out, meta_out = await asyncio.gather(
-            self._scraper.fetch(base_url, expect_json=False),
-            self._try_fetch_json(f"{base_url}/products.json?limit=50"),
-            self._try_fetch_json(f"{base_url}/collections.json?limit=50"),
-            self._try_fetch_json(f"{base_url}/meta.json"),
-            return_exceptions=True,
-        )
+            if isinstance(homepage_res, BaseException):
+                if isinstance(homepage_res, AppError):
+                    raise homepage_res
+                raise UpstreamScrapeError(f"Failed to fetch storefront '{base_url}': {homepage_res}")
 
-        if isinstance(homepage_res, BaseException):
-            if isinstance(homepage_res, AppError):
-                raise homepage_res
-            raise UpstreamScrapeError(f"Failed to fetch storefront '{base_url}': {homepage_res}")
+            products_json = products_out[0] if isinstance(products_out, tuple) else None
+            collections_json = collections_out[0] if isinstance(collections_out, tuple) else None
+            meta_json = meta_out[0] if isinstance(meta_out, tuple) else None
 
-        products_json = products_out[0] if isinstance(products_out, tuple) else None
-        collections_json = collections_out[0] if isinstance(collections_out, tuple) else None
-        meta_json = meta_out[0] if isinstance(meta_out, tuple) else None
+            built = parse_store_profile(
+                domain=domain,
+                base_url=base_url,
+                final_url=homepage_res.final_url,
+                html=homepage_res.text,
+                headers=homepage_res.headers,
+                meta_json=meta_json,
+                products_json=products_json,
+                collections_json=collections_json,
+            )
 
-        profile = parse_store_profile(
-            domain=domain,
-            base_url=base_url,
-            final_url=homepage_res.final_url,
-            html=homepage_res.text,
-            headers=homepage_res.headers,
-            meta_json=meta_json,
-            products_json=products_json,
-            collections_json=collections_json,
-        )
-
-        await self._cache.set_json(
-            cache_key,
-            profile.model_dump(mode="json"),
-            self._settings.cache_ttl_store,
-        )
-        if profile.currency:
             await self._cache.set_json(
-                build_cache_key("currency", domain),
-                {"currency": profile.currency},
+                cache_key,
+                built.model_dump(mode="json"),
                 self._settings.cache_ttl_store,
             )
+            if built.currency:
+                await self._cache.set_json(
+                    build_cache_key("currency", domain),
+                    {"currency": built.currency},
+                    self._settings.cache_ttl_store,
+                )
+            return built, homepage_res.strategy
+
+        if refresh:
+            profile, strategy = await _load_store()
+        else:
+            profile, strategy = await self._singleflight.do(cache_key, _load_store)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return profile, ScrapeMeta(
@@ -143,7 +151,7 @@ class ShopifyIntelligenceService:
             normalized_domain=domain,
             cached=False,
             cache_ttl_seconds=self._settings.cache_ttl_store,
-            scrape_strategy=homepage_res.strategy,
+            scrape_strategy=strategy,  # type: ignore[arg-type]
             elapsed_ms=elapsed_ms,
         )
 
@@ -181,47 +189,53 @@ class ShopifyIntelligenceService:
                     elapsed_ms=elapsed_ms,
                 )
 
-        await validate_public_hostname(base_url)
-
         if collection_slug:
             feed_url = f"{base_url}/collections/{collection_slug}/products.json?limit={limit}&page={page}"
         else:
             feed_url = f"{base_url}/products.json?limit={limit}&page={page}"
 
-        payload, result = await self._scraper.fetch_json(feed_url)
-        currency = await self._fetch_store_currency(base_url, domain)
+        async def _load_products() -> tuple[PaginatedProducts, str]:
+            await validate_public_hostname(base_url)
+            payload, result = await self._scraper.fetch_json(feed_url)
+            currency = await self._fetch_store_currency(base_url, domain)
 
-        raw_products = payload.get("products")
-        if not isinstance(raw_products, list):
-            raise UpstreamScrapeError(f"Unexpected products feed payload from '{feed_url}'.")
+            raw_products = payload.get("products")
+            if not isinstance(raw_products, list):
+                raise UpstreamScrapeError(f"Unexpected products feed payload from '{feed_url}'.")
 
-        products = [
-            parse_product_from_shopify_json(
-                raw=item,
+            products = [
+                parse_product_from_shopify_json(
+                    raw=item,
+                    store_domain=domain,
+                    base_url=base_url,
+                    currency=currency,
+                )
+                for item in raw_products
+                if isinstance(item, dict) and item.get("handle")
+            ]
+
+            built = PaginatedProducts(
                 store_domain=domain,
-                base_url=base_url,
+                page=page,
+                limit=limit,
+                count=len(products),
+                has_more=len(products) == limit,
+                collection=collection_slug,
                 currency=currency,
+                products=products,
             )
-            for item in raw_products
-            if isinstance(item, dict) and item.get("handle")
-        ]
 
-        data = PaginatedProducts(
-            store_domain=domain,
-            page=page,
-            limit=limit,
-            count=len(products),
-            has_more=len(products) == limit,
-            collection=collection_slug,
-            currency=currency,
-            products=products,
-        )
+            await self._cache.set_json(
+                cache_key,
+                built.model_dump(mode="json"),
+                self._settings.cache_ttl_products,
+            )
+            return built, result.strategy
 
-        await self._cache.set_json(
-            cache_key,
-            data.model_dump(mode="json"),
-            self._settings.cache_ttl_products,
-        )
+        if refresh:
+            data, strategy = await _load_products()
+        else:
+            data, strategy = await self._singleflight.do(cache_key, _load_products)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return data, ScrapeMeta(
@@ -229,7 +243,7 @@ class ShopifyIntelligenceService:
             normalized_domain=domain,
             cached=False,
             cache_ttl_seconds=self._settings.cache_ttl_products,
-            scrape_strategy=result.strategy,
+            scrape_strategy=strategy,  # type: ignore[arg-type]
             elapsed_ms=elapsed_ms,
         )
 
@@ -259,71 +273,78 @@ class ShopifyIntelligenceService:
                     elapsed_ms=elapsed_ms,
                 )
 
-        await validate_public_hostname(base_url)
+        async def _load_product() -> tuple[NormalizedProduct, str]:
+            await validate_public_hostname(base_url)
 
-        # Fetch .json and .js concurrently so decimal pricing/timestamps merge with live variant availability.
-        json_task = self._scraper.fetch_json(f"{product_url}.json")
-        ajax_task = self._try_fetch_json(f"{product_url}.js")
-        currency_task = self._fetch_store_currency(base_url, domain)
-        json_out, ajax_out, currency_out = await asyncio.gather(
-            json_task,
-            ajax_task,
-            currency_task,
-            return_exceptions=True,
-        )
+            # Fetch .json and .js concurrently so decimal pricing/timestamps merge with live variant availability.
+            json_task = self._scraper.fetch_json(f"{product_url}.json")
+            ajax_task = self._try_fetch_json(f"{product_url}.js")
+            currency_task = self._fetch_store_currency(base_url, domain)
+            json_out, ajax_out, currency_out = await asyncio.gather(
+                json_task,
+                ajax_task,
+                currency_task,
+                return_exceptions=True,
+            )
 
-        currency = currency_out if isinstance(currency_out, str) else None
-        ajax_payload = ajax_out[0] if isinstance(ajax_out, tuple) else None
-        ajax_result = ajax_out[1] if isinstance(ajax_out, tuple) else None
+            currency = currency_out if isinstance(currency_out, str) else None
+            ajax_payload = ajax_out[0] if isinstance(ajax_out, tuple) else None
+            ajax_result = ajax_out[1] if isinstance(ajax_out, tuple) else None
 
-        product: NormalizedProduct | None = None
-        strategy = "curl_cffi"
+            built: NormalizedProduct | None = None
+            strat = "curl_cffi"
 
-        if isinstance(json_out, tuple):
-            json_payload, json_result = json_out
-            strategy = json_result.strategy
-            raw_product = json_payload.get("product")
-            if isinstance(raw_product, dict):
-                product = parse_product_from_shopify_json(
-                    raw=raw_product,
+            if isinstance(json_out, tuple):
+                json_payload, json_result = json_out
+                strat = json_result.strategy
+                raw_product = json_payload.get("product")
+                if isinstance(raw_product, dict):
+                    built = parse_product_from_shopify_json(
+                        raw=raw_product,
+                        store_domain=domain,
+                        base_url=base_url,
+                        currency=currency,
+                        ajax_js=ajax_payload,
+                    )
+            elif isinstance(json_out, ResourceNotFoundError) and ajax_payload is None:
+                raise json_out
+
+            if built is None and isinstance(ajax_payload, dict) and ajax_payload.get("handle"):
+                strat = ajax_result.strategy if ajax_result else strat
+                built = parse_product_from_ajax_js(
+                    raw=ajax_payload,
                     store_domain=domain,
                     base_url=base_url,
                     currency=currency,
-                    ajax_js=ajax_payload,
-                )
-        elif isinstance(json_out, ResourceNotFoundError) and ajax_payload is None:
-            raise json_out
-
-        if product is None and isinstance(ajax_payload, dict) and ajax_payload.get("handle"):
-            strategy = ajax_result.strategy if ajax_result else strategy
-            product = parse_product_from_ajax_js(
-                raw=ajax_payload,
-                store_domain=domain,
-                base_url=base_url,
-                currency=currency,
-            )
-
-        if product is None:
-            html_res = await self._scraper.fetch(product_url, expect_json=False)
-            strategy = html_res.strategy
-            if html_res.status_code == 404:
-                raise ResourceNotFoundError(f"Product not found at '{product_url}'.")
-            product = parse_product_from_html(
-                html=html_res.text,
-                handle=handle,
-                store_domain=domain,
-                base_url=base_url,
-            )
-            if product is None:
-                raise UpstreamScrapeError(
-                    f"Could not extract structured product data from '{product_url}'."
                 )
 
-        await self._cache.set_json(
-            cache_key,
-            product.model_dump(mode="json"),
-            self._settings.cache_ttl_product,
-        )
+            if built is None:
+                html_res = await self._scraper.fetch(product_url, expect_json=False)
+                strat = html_res.strategy
+                if html_res.status_code == 404:
+                    raise ResourceNotFoundError(f"Product not found at '{product_url}'.")
+                built = parse_product_from_html(
+                    html=html_res.text,
+                    handle=handle,
+                    store_domain=domain,
+                    base_url=base_url,
+                )
+                if built is None:
+                    raise UpstreamScrapeError(
+                        f"Could not extract structured product data from '{product_url}'."
+                    )
+
+            await self._cache.set_json(
+                cache_key,
+                built.model_dump(mode="json"),
+                self._settings.cache_ttl_product,
+            )
+            return built, strat
+
+        if refresh:
+            product, strategy = await _load_product()
+        else:
+            product, strategy = await self._singleflight.do(cache_key, _load_product)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return product, ScrapeMeta(
@@ -361,33 +382,40 @@ class ShopifyIntelligenceService:
                     elapsed_ms=elapsed_ms,
                 )
 
-        await validate_public_hostname(base_url)
-
         feed_url = f"{base_url}/collections.json?limit={limit}&page={page}"
-        collections_out, res = await self._try_fetch_json(feed_url)
 
-        if collections_out is not None and res is not None:
-            collections = parse_collections_from_json(collections_out, base_url=base_url)
-            strategy = res.strategy
+        async def _load_collections() -> tuple[PaginatedCollections, str]:
+            await validate_public_hostname(base_url)
+            collections_out, res = await self._try_fetch_json(feed_url)
+
+            if collections_out is not None and res is not None:
+                collections = parse_collections_from_json(collections_out, base_url=base_url)
+                strat = res.strategy
+            else:
+                html_res = await self._scraper.fetch(f"{base_url}/collections", expect_json=False)
+                collections = parse_collections_from_html(html_res.text, base_url=base_url, limit=limit)
+                strat = html_res.strategy
+
+            built = PaginatedCollections(
+                store_domain=domain,
+                page=page,
+                limit=limit,
+                count=len(collections),
+                has_more=len(collections) == limit,
+                collections=collections,
+            )
+
+            await self._cache.set_json(
+                cache_key,
+                built.model_dump(mode="json"),
+                self._settings.cache_ttl_collections,
+            )
+            return built, strat
+
+        if refresh:
+            data, strategy = await _load_collections()
         else:
-            html_res = await self._scraper.fetch(f"{base_url}/collections", expect_json=False)
-            collections = parse_collections_from_html(html_res.text, base_url=base_url, limit=limit)
-            strategy = html_res.strategy
-
-        data = PaginatedCollections(
-            store_domain=domain,
-            page=page,
-            limit=limit,
-            count=len(collections),
-            has_more=len(collections) == limit,
-            collections=collections,
-        )
-
-        await self._cache.set_json(
-            cache_key,
-            data.model_dump(mode="json"),
-            self._settings.cache_ttl_collections,
-        )
+            data, strategy = await self._singleflight.do(cache_key, _load_collections)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return data, ScrapeMeta(
@@ -395,7 +423,7 @@ class ShopifyIntelligenceService:
             normalized_domain=domain,
             cached=False,
             cache_ttl_seconds=self._settings.cache_ttl_collections,
-            scrape_strategy=strategy,
+            scrape_strategy=strategy,  # type: ignore[arg-type]
             elapsed_ms=elapsed_ms,
         )
 

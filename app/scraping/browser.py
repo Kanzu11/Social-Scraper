@@ -11,6 +11,7 @@ from app.core.exceptions import (
     UpstreamTimeoutError,
 )
 from app.scraping.http_client import RawResponse
+from app.scraping.proxy import ProxyRotator
 from app.utils.url import validate_public_hostname
 
 logger = logging.getLogger(__name__)
@@ -32,19 +33,46 @@ _USER_AGENT = (
 class PlaywrightBrowserClient:
     """Lazy async Chromium fallback client with bounded concurrency."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        proxy_rotator: ProxyRotator | None = None,
+    ) -> None:
         self._settings = settings
+        self._proxy_rotator = proxy_rotator or ProxyRotator(
+            settings.parsed_proxy_urls,
+            cooldown_seconds=settings.proxy_cooldown_seconds,
+        )
         self._playwright: Any = None
         self._browser: Any = None
         self._startup_lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(settings.playwright_max_concurrency)
 
+    def _is_browser_alive(self) -> bool:
+        if self._browser is None:
+            return False
+        is_connected = getattr(self._browser, "is_connected", None)
+        if callable(is_connected):
+            try:
+                return bool(is_connected())
+            except Exception:
+                return False
+        return True
+
     async def _ensure_browser(self) -> Any:
-        if self._browser is not None:
+        if self._is_browser_alive():
             return self._browser
         async with self._startup_lock:
-            if self._browser is not None:
+            if self._is_browser_alive():
                 return self._browser
+            if self._browser is not None or self._playwright is not None:
+                logger.warning("Playwright Chromium disconnected; relaunching browser.")
+                try:
+                    await self.close()
+                except Exception:
+                    self._browser = None
+                    self._playwright = None
+
             try:
                 from playwright.async_api import async_playwright
             except ImportError as exc:
@@ -62,8 +90,8 @@ class PlaywrightBrowserClient:
                         "--no-sandbox",
                     ],
                 }
-                if self._settings.proxy_url:
-                    launch_kwargs["proxy"] = {"server": self._settings.proxy_url}
+                if self._proxy_rotator.has_proxies:
+                    launch_kwargs["proxy"] = {"server": "per-context"}
                 self._browser = await self._playwright.chromium.launch(**launch_kwargs)
                 logger.info("Initialized Playwright Chromium fallback browser.")
             except Exception as exc:
@@ -103,12 +131,16 @@ class PlaywrightBrowserClient:
             await route.continue_()
 
         async with self._semaphore:
-            context = await browser.new_context(
-                user_agent=_USER_AGENT,
-                viewport={"width": 1366, "height": 768},
-                locale="en-US",
-                java_script_enabled=True,
-            )
+            selected_proxy = self._proxy_rotator.next_proxy()
+            context_kwargs: dict[str, Any] = {
+                "user_agent": _USER_AGENT,
+                "viewport": {"width": 1366, "height": 768},
+                "locale": "en-US",
+                "java_script_enabled": True,
+            }
+            if selected_proxy:
+                context_kwargs["proxy"] = {"server": selected_proxy}
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
             try:
                 await page.route("**/*", _route_handler)
@@ -132,6 +164,8 @@ class PlaywrightBrowserClient:
                     await validate_public_hostname(final_url)
 
                 status_code = int(response.status) if response is not None else 200
+                if status_code in (403, 429):
+                    self._proxy_rotator.mark_unhealthy(selected_proxy)
                 resp_headers = (
                     {str(k).lower(): str(v) for k, v in (await response.all_headers()).items()}
                     if response is not None
@@ -160,12 +194,14 @@ class PlaywrightBrowserClient:
             except (SSRFBlockedError, InvalidUrlError):
                 raise
             except TimeoutError as exc:
+                self._proxy_rotator.mark_unhealthy(selected_proxy)
                 if blocked_ssrf_error:
                     raise blocked_ssrf_error[0] from exc
                 raise UpstreamTimeoutError(
                     f"Playwright timed out rendering '{url}' after {timeout_ms}ms."
                 ) from exc
             except Exception as exc:
+                self._proxy_rotator.mark_unhealthy(selected_proxy)
                 if blocked_ssrf_error:
                     raise blocked_ssrf_error[0] from exc
                 if exc.__class__.__name__ == "TimeoutError":
