@@ -17,6 +17,7 @@ from app.models.product import (
 )
 from app.models.store import StoreProfile
 from app.scraping.client import HybridScraper, ScrapeResult
+from app.services.parsers.bestsellers_parser import extract_ranked_product_handles
 from app.services.parsers.collection_parser import (
     parse_collections_from_html,
     parse_collections_from_json,
@@ -25,6 +26,10 @@ from app.services.parsers.product_parser import (
     parse_product_from_ajax_js,
     parse_product_from_html,
     parse_product_from_shopify_json,
+)
+from app.services.parsers.sitemap_parser import (
+    parse_product_sitemap_urls,
+    parse_products_from_sitemap,
 )
 from app.services.parsers.store_parser import parse_store_profile
 from app.utils.url import (
@@ -51,6 +56,62 @@ class ShopifyIntelligenceService:
         self._scraper = scraper
         self._cache = cache
         self._singleflight = SingleFlight()
+
+    async def _try_fetch_text(self, url: str) -> ScrapeResult | None:
+        try:
+            result = await self._scraper.fetch(url, expect_json=False)
+            if result.status_code == 200:
+                return result
+            return None
+        except AppError as exc:
+            logger.debug("Optional text fetch skipped for %s: %s", url, exc.code)
+            return None
+
+    async def _count_sitemap_products(self, base_url: str) -> int | None:
+        index_res = await self._try_fetch_text(f"{base_url}/sitemap.xml")
+        if index_res is None:
+            return None
+        child_urls = parse_product_sitemap_urls(index_res.text)[:3]
+        if not child_urls:
+            direct = parse_products_from_sitemap(index_res.text)
+            return len(direct) if direct else None
+        child_results = await asyncio.gather(
+            *(self._try_fetch_text(url) for url in child_urls),
+            return_exceptions=True,
+        )
+        seen_handles: set[str] = set()
+        found_any = False
+        for res in child_results:
+            if isinstance(res, ScrapeResult):
+                pairs = parse_products_from_sitemap(res.text)
+                if pairs:
+                    found_any = True
+                for _, handle in pairs:
+                    seen_handles.add(handle.lower())
+        return len(seen_handles) if found_any else None
+
+    async def _hydrate_handles(
+        self,
+        base_url: str,
+        handles: list[str],
+        refresh: bool = False,
+        concurrency: int = 4,
+    ) -> list[NormalizedProduct]:
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _fetch_one(handle: str) -> NormalizedProduct | None:
+            async with sem:
+                try:
+                    product, _ = await self.get_single_product(
+                        f"{base_url}/products/{handle}",
+                        refresh=refresh,
+                    )
+                    return product
+                except AppError:
+                    return None
+
+        results = await asyncio.gather(*(_fetch_one(h) for h in handles))
+        return [p for p in results if p is not None]
 
     async def _try_fetch_json(self, url: str) -> tuple[dict[str, Any] | None, ScrapeResult | None]:
         try:
@@ -99,11 +160,12 @@ class ShopifyIntelligenceService:
 
         async def _load_store() -> tuple[StoreProfile, str]:
             await validate_public_hostname(base_url)
-            homepage_res, products_out, collections_out, meta_out = await asyncio.gather(
+            homepage_res, products_out, collections_out, meta_out, sitemap_count = await asyncio.gather(
                 self._scraper.fetch(base_url, expect_json=False),
                 self._try_fetch_json(f"{base_url}/products.json?limit=50"),
                 self._try_fetch_json(f"{base_url}/collections.json?limit=50"),
                 self._try_fetch_json(f"{base_url}/meta.json"),
+                self._count_sitemap_products(base_url),
                 return_exceptions=True,
             )
 
@@ -115,6 +177,7 @@ class ShopifyIntelligenceService:
             products_json = products_out[0] if isinstance(products_out, tuple) else None
             collections_json = collections_out[0] if isinstance(collections_out, tuple) else None
             meta_json = meta_out[0] if isinstance(meta_out, tuple) else None
+            total_products_count = sitemap_count if isinstance(sitemap_count, int) else None
 
             built = parse_store_profile(
                 domain=domain,
@@ -125,6 +188,7 @@ class ShopifyIntelligenceService:
                 meta_json=meta_json,
                 products_json=products_json,
                 collections_json=collections_json,
+                total_products_count=total_products_count,
             )
 
             await self._cache.set_json(
@@ -196,30 +260,65 @@ class ShopifyIntelligenceService:
 
         async def _load_products() -> tuple[PaginatedProducts, str]:
             await validate_public_hostname(base_url)
-            payload, result = await self._scraper.fetch_json(feed_url)
             currency = await self._fetch_store_currency(base_url, domain)
 
-            raw_products = payload.get("products")
-            if not isinstance(raw_products, list):
-                raise UpstreamScrapeError(f"Unexpected products feed payload from '{feed_url}'.")
+            try:
+                payload, result = await self._scraper.fetch_json(feed_url)
+                raw_products = payload.get("products")
+                if not isinstance(raw_products, list):
+                    raise UpstreamScrapeError(f"Unexpected products feed payload from '{feed_url}'.")
 
-            products = [
-                parse_product_from_shopify_json(
-                    raw=item,
-                    store_domain=domain,
-                    base_url=base_url,
-                    currency=currency,
-                )
-                for item in raw_products
-                if isinstance(item, dict) and item.get("handle")
-            ]
+                products = [
+                    parse_product_from_shopify_json(
+                        raw=item,
+                        store_domain=domain,
+                        base_url=base_url,
+                        currency=currency,
+                    )
+                    for item in raw_products
+                    if isinstance(item, dict) and item.get("handle")
+                ]
+                has_more = len(products) == limit
+                strat = result.strategy
+            except (ResourceNotFoundError, UpstreamScrapeError):
+                logger.info("Products JSON unavailable at %s; trying sitemap/HTML fallback.", feed_url)
+                discovered_handles: list[str] = []
+                strat = "curl_cffi"
+
+                if not collection_slug:
+                    index_res = await self._try_fetch_text(f"{base_url}/sitemap.xml")
+                    if index_res is not None:
+                        strat = index_res.strategy
+                        child_urls = parse_product_sitemap_urls(index_res.text)
+                        if child_urls:
+                            prod_sm = await self._try_fetch_text(child_urls[0])
+                            if prod_sm is not None:
+                                discovered_handles = [
+                                    handle for _, handle in parse_products_from_sitemap(prod_sm.text)
+                                ]
+                        else:
+                            discovered_handles = [
+                                handle for _, handle in parse_products_from_sitemap(index_res.text)
+                            ]
+
+                if not discovered_handles:
+                    listing_path = f"/collections/{collection_slug}" if collection_slug else "/collections/all"
+                    html_res = await self._scraper.fetch(f"{base_url}{listing_path}", expect_json=False)
+                    strat = html_res.strategy
+                    discovered_handles = extract_ranked_product_handles(html_res.text, limit=250)
+
+                fallback_limit = min(limit, 12)
+                start = (page - 1) * fallback_limit
+                page_handles = discovered_handles[start : start + fallback_limit]
+                products = await self._hydrate_handles(base_url, page_handles, refresh=refresh)
+                has_more = (start + fallback_limit) < len(discovered_handles)
 
             built = PaginatedProducts(
                 store_domain=domain,
                 page=page,
                 limit=limit,
                 count=len(products),
-                has_more=len(products) == limit,
+                has_more=has_more,
                 collection=collection_slug,
                 currency=currency,
                 products=products,
@@ -230,7 +329,7 @@ class ShopifyIntelligenceService:
                 built.model_dump(mode="json"),
                 self._settings.cache_ttl_products,
             )
-            return built, result.strategy
+            return built, strat
 
         if refresh:
             data, strategy = await _load_products()
@@ -423,6 +522,103 @@ class ShopifyIntelligenceService:
             normalized_domain=domain,
             cached=False,
             cache_ttl_seconds=self._settings.cache_ttl_collections,
+            scrape_strategy=strategy,  # type: ignore[arg-type]
+            elapsed_ms=elapsed_ms,
+        )
+
+    async def get_best_sellers(
+        self,
+        raw_url: str,
+        limit: int = 20,
+        collection: str = "all",
+        refresh: bool = False,
+    ) -> tuple[PaginatedProducts, ScrapeMeta]:
+        started = time.perf_counter()
+        base_url = normalize_store_url(raw_url)
+        domain = extract_domain(base_url)
+        collection_slug = collection.strip().strip("/") or "all"
+        cache_key = build_cache_key("bestsellers", domain, collection_slug, str(limit))
+
+        if not refresh:
+            cached = await self._cache.get_json(cache_key)
+            if cached is not None:
+                data = PaginatedProducts.model_validate(cached)
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                return data, ScrapeMeta(
+                    source_url=f"{base_url}/collections/{collection_slug}?sort_by=best-selling",
+                    normalized_domain=domain,
+                    cached=True,
+                    cache_ttl_seconds=self._settings.cache_ttl_products,
+                    scrape_strategy="cache",
+                    elapsed_ms=elapsed_ms,
+                )
+
+        listing_url = f"{base_url}/collections/{collection_slug}?sort_by=best-selling"
+
+        async def _load_bestsellers() -> tuple[PaginatedProducts, str]:
+            await validate_public_hostname(base_url)
+            html_out, json_out, currency_out = await asyncio.gather(
+                self._scraper.fetch(listing_url, expect_json=False),
+                self._try_fetch_json(f"{base_url}/collections/{collection_slug}/products.json?limit=250"),
+                self._fetch_store_currency(base_url, domain),
+                return_exceptions=True,
+            )
+
+            if isinstance(html_out, BaseException):
+                if isinstance(html_out, AppError):
+                    raise html_out
+                raise UpstreamScrapeError(f"Failed to fetch best-sellers page '{listing_url}': {html_out}")
+
+            currency = currency_out if isinstance(currency_out, str) else None
+            ranked_handles = extract_ranked_product_handles(html_out.text, limit=limit)
+            by_handle: dict[str, NormalizedProduct] = {}
+
+            if isinstance(json_out, tuple) and isinstance(json_out[0], dict):
+                for item in json_out[0].get("products") or []:
+                    if isinstance(item, dict) and item.get("handle"):
+                        parsed = parse_product_from_shopify_json(
+                            raw=item,
+                            store_domain=domain,
+                            base_url=base_url,
+                            currency=currency,
+                        )
+                        by_handle[parsed.handle.lower()] = parsed
+
+            missing_handles = [h for h in ranked_handles if h.lower() not in by_handle]
+            if missing_handles:
+                hydrated = await self._hydrate_handles(base_url, missing_handles, refresh=refresh)
+                for product in hydrated:
+                    by_handle[product.handle.lower()] = product
+
+            ordered = [by_handle[h.lower()] for h in ranked_handles if h.lower() in by_handle][:limit]
+            built = PaginatedProducts(
+                store_domain=domain,
+                page=1,
+                limit=limit,
+                count=len(ordered),
+                has_more=len(ranked_handles) > len(ordered),
+                collection=collection_slug,
+                currency=currency,
+                products=ordered,
+            )
+            await self._cache.set_json(
+                cache_key,
+                built.model_dump(mode="json"),
+                self._settings.cache_ttl_products,
+            )
+            return built, html_out.strategy
+
+        if refresh:
+            data, strategy = await _load_bestsellers()
+        else:
+            data, strategy = await self._singleflight.do(cache_key, _load_bestsellers)
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return data, ScrapeMeta(
+            source_url=listing_url,
+            normalized_domain=domain,
+            cached=False,
+            cache_ttl_seconds=self._settings.cache_ttl_products,
             scrape_strategy=strategy,  # type: ignore[arg-type]
             elapsed_ms=elapsed_ms,
         )

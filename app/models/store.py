@@ -39,6 +39,7 @@ class DetectedApp(BaseModel):
         "page_builder",
         "upsell_conversion",
         "payments_bnpl",
+        "storefront_framework",
     ]
     confidence: Literal["high", "medium"]
     evidence: str
@@ -69,6 +70,7 @@ class CatalogSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sampled_products_count: int = 0
+    total_products_count: int | None = None
     collections_count: int | None = None
     in_stock_ratio: float | None = None
     price_range: PriceRange = Field(default_factory=PriceRange)
@@ -98,5 +100,6 @@ class StoreProfile(BaseModel):
     contact_emails: list[str] = Field(default_factory=list)
     phone_numbers: list[str] = Field(default_factory=list)
     social_links: SocialLinks = Field(default_factory=SocialLinks)
+    policy_urls: dict[str, str] = Field(default_factory=dict)
     detected_apps: list[DetectedApp] = Field(default_factory=list)
     catalog: CatalogSummary = Field(default_factory=CatalogSummary)

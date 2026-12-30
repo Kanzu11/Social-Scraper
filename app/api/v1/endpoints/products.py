@@ -107,3 +107,38 @@ async def batch_products(
     data, meta = await service.get_batch_products(payload.urls, refresh=payload.refresh)
     response.headers["X-Cache"] = "HIT" if meta.cached else "MISS"
     return ApiResponse(success=True, meta=meta, data=data)
+
+
+@router.get(
+    "/bestsellers",
+    response_model=ApiResponse[PaginatedProducts],
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid or blocked URL"},
+        403: {"model": ErrorResponse, "description": "Tier restriction"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+    },
+    summary="List best-selling products",
+    description=(
+        "Extracts products ranked strictly by Shopify's `?sort_by=best-selling` collection order, "
+        "enriched with full JSON pricing and variant details."
+    ),
+)
+async def get_bestsellers(
+    response: Response,
+    auth: AuthDep,
+    settings: SettingsDep,
+    service: ShopifyServiceDep,
+    url: str = Query(..., description="Shopify store URL or domain."),
+    limit: int = Query(20, ge=1, le=50, description="Max ranked products to return (max 50)."),
+    collection: str = Query("all", description="Collection handle (defaults to 'all')."),
+    refresh: bool = Query(False, description="Bypass cache and re-scrape live data."),
+) -> ApiResponse[PaginatedProducts]:
+    enforce_refresh_permission(auth, refresh, settings)
+    data, meta = await service.get_best_sellers(
+        url,
+        limit=limit,
+        collection=collection,
+        refresh=refresh,
+    )
+    response.headers["X-Cache"] = "HIT" if meta.cached else "MISS"
+    return ApiResponse(success=True, meta=meta, data=data)

@@ -14,6 +14,7 @@ AppCategory = Literal[
     "page_builder",
     "upsell_conversion",
     "payments_bnpl",
+    "storefront_framework",
 ]
 
 
@@ -289,6 +290,26 @@ APP_SIGNATURES: tuple[AppSignature, ...] = (
         "payments_bnpl",
         ("js.afterpay.com", "static.afterpay.com"),
         ("afterpay-placement",),
+    ),
+    # Headless storefront frameworks
+    AppSignature(
+        "Shopify Hydrogen",
+        "shopify-hydrogen",
+        "storefront_framework",
+        ("hydrogen-shopify", "__remixcontext"),
+        ("cdn.shopify.com/oxygen",),
+    ),
+    AppSignature(
+        "Next.js Commerce",
+        "nextjs-commerce",
+        "storefront_framework",
+        ("/_next/static/", "__next_data__"),
+    ),
+    AppSignature(
+        "Nuxt",
+        "nuxt",
+        "storefront_framework",
+        ("/_nuxt/", "__nuxt__"),
     ),
 )
 

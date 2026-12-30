@@ -78,12 +78,16 @@ async def test_playwright_relaunches_when_disconnected():
 async def test_singleflight_deduplicates_concurrent_store_fetches():
     settings = Settings(redis_url=None)
     cache = MemoryCache()
-    fetch_calls = 0
+    homepage_calls = 0
+    sitemap_calls = 0
 
     class SlowFakeScraper:
         async def fetch(self, url: str, expect_json: bool = False) -> ScrapeResult:
-            nonlocal fetch_calls
-            fetch_calls += 1
+            nonlocal homepage_calls, sitemap_calls
+            if url.endswith("/sitemap.xml"):
+                sitemap_calls += 1
+            else:
+                homepage_calls += 1
             await asyncio.sleep(0.05)
             return ScrapeResult(
                 url=url,
@@ -121,5 +125,6 @@ async def test_singleflight_deduplicates_concurrent_store_fetches():
         )
 
     assert len(results) == 15
-    assert fetch_calls == 1
+    assert homepage_calls == 1
+    assert sitemap_calls == 1
     assert all(profile.myshopify_domain == "stampede.myshopify.com" for profile, _ in results)

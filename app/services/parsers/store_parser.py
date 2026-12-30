@@ -77,6 +77,12 @@ _IGNORED_SOCIAL_PATHS = {"", "/", "/sharer", "/share", "/intent", "/tr", "/plugi
 _IGNORED_SOCIAL_PREFIXES = ("/intent/", "/sharer/", "/share/", "/plugins/", "/dialog/")
 
 _PHONE_CLEAN_RE = re.compile(r"[^\d+]")
+_POLICY_SLUGS: dict[str, str] = {
+    "refund-policy": "refund",
+    "shipping-policy": "shipping",
+    "privacy-policy": "privacy",
+    "terms-of-service": "terms",
+}
 
 
 def detect_is_shopify(
@@ -247,6 +253,20 @@ def _extract_social_links(soup: BeautifulSoup) -> SocialLinks:
     return SocialLinks(**resolved)
 
 
+def _extract_policy_urls(soup: BeautifulSoup, base_url: str) -> dict[str, str]:
+    policies: dict[str, str] = {}
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        if "/policies/" not in href.lower():
+            continue
+        full_url = urljoin(base_url, href.split("?", 1)[0].split("#", 1)[0])
+        path = urlparse(full_url).path.lower()
+        for slug, key in _POLICY_SLUGS.items():
+            if key not in policies and f"/policies/{slug}" in path:
+                policies[key] = full_url
+    return policies
+
+
 def _is_password_protected(html: str, final_url: str) -> bool:
     if urlparse(final_url).path.rstrip("/").endswith("/password"):
         return True
@@ -263,6 +283,7 @@ def _build_catalog_summary(
     currency: str | None,
     products_json: dict[str, Any] | None,
     collections_json: dict[str, Any] | None,
+    total_products_count: int | None = None,
 ) -> CatalogSummary:
     raw_products = (
         products_json.get("products", [])
@@ -337,6 +358,7 @@ def _build_catalog_summary(
 
     return CatalogSummary(
         sampled_products_count=len(raw_products),
+        total_products_count=total_products_count,
         collections_count=len(raw_collections) if raw_collections is not None else None,
         in_stock_ratio=in_stock_ratio,
         price_range=PriceRange(
@@ -359,6 +381,7 @@ def parse_store_profile(
     meta_json: dict[str, Any] | None = None,
     products_json: dict[str, Any] | None = None,
     collections_json: dict[str, Any] | None = None,
+    total_products_count: int | None = None,
 ) -> StoreProfile:
     """Build normalized StoreProfile or raise NotShopifyStoreError."""
     if not detect_is_shopify(html, headers, meta_json, products_json):
@@ -424,11 +447,13 @@ def parse_store_profile(
         contact_emails=_extract_emails(soup, html),
         phone_numbers=_extract_phones(soup),
         social_links=_extract_social_links(soup),
+        policy_urls=_extract_policy_urls(soup, base_url),
         detected_apps=detect_apps(html),
         catalog=_build_catalog_summary(
             base_url=base_url,
             currency=str(currency).upper() if currency else None,
             products_json=products_json,
             collections_json=collections_json,
+            total_products_count=total_products_count,
         ),
     )
